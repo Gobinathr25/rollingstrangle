@@ -3,17 +3,21 @@ import time
 import csv
 import threading
 import requests
+import socket
+import webbrowser
 import pandas as pd
 import streamlit as st
 from datetime import date, datetime
 from urllib.parse import urlparse, parse_qs
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
 
 # --- CREDENTIALS CONFIGURATION ---
 CLIENT_ID = "BA7YPKWB99-100" 
 SECRET_KEY = "QCLMG4M9UH"
-REDIRECT_URI = "https://127.0.0.1"
+# Crucial: Ensure this matches the HTTP profile configured on your Fyers Dashboard
+REDIRECT_URI = "http://127.0.0.1:5000/"
 
 INDEX_MAP = {
     "NIFTY": {"sym": "NSE:NIFTY50-INDEX", "csv": "https://public.fyers.in/sym_details/NSE_FO.csv", "dist": 300, "h_dist": 700, "int": 50},
@@ -33,22 +37,54 @@ def log_order_execution(index_name, symbol, qty, side, price, action_type):
                 writer.writerow(["Timestamp", "Index", "Option Symbol", "Quantity", "Side", "Execution Price", "Action Type"])
             writer.writerow([datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], index_name, symbol, qty, side, f"₹{price:.2f}", action_type])
 
-# --- APP RUNTIME STATE MATRICES ---
-if "terminal" not in st.session_state:
+# --- LOCAL NETWORK OAUTH INTERCEPTOR ---
+captured_auth_code = None
+
+class OAuthCallbackHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        global captured_auth_code
+        self.send_response(200)
+        self.send_header("Content-type", "text/html")
+        self.end_headers()
+        
+        # Parse the URL path query variables arriving at the local port
+        query_components = parse_qs(urlparse(self.path).query)
+        if "auth_code" in query_components:
+            captured_auth_code = query_components["auth_code"][0]
+            # Output confirmation directly onto the browser window tab
+            self.wfile.write(b"<html><body style='font-family:sans-serif; text-align:center; margin-top:50px;'>")
+            self.wfile.write(b"<h2 style='color:#2ecc71;'>🚀 Verification Successful!</h2>")
+            self.wfile.write(b"<p>Fyers authorization code intercepted. You can close this browser tab now.</p>")
+            self.wfile.write(b"</body></html>")
+        else:
+            self.wfile.write(b"Authorization parameter missing. Retry.")
+
+    def log_message(self, format, *args):
+        return  # Suppress internal console logging junk
+
+def run_temporary_oauth_server():
+    """Spins up a light micro-server to catch incoming browser headers on port 5000."""
+    server = HTTPServer(("127.0.0.1", 5000), OAuthCallbackHandler)
+    while captured_auth_code is None:
+        server.handle_request()
+    server.server_close()
+
+# --- INITIALIZE STATE MATRICES ---
+if "ws_data" not in st.session_state:
     st.session_state.ws_data = {}
     st.session_state.market_data = {idx: {"ltp": 0.0, "st_up": 0.0, "st_low": 0.0, "lot": 0, "margin": 0.0} for idx in INDEX_MAP}
     st.session_state.positions = []
-    st.session_state.order_history = []  # Live Order Book Store
+    st.session_state.order_history = []  
     st.session_state.active_signals = {idx: "HOLD" for idx in INDEX_MAP}
     st.session_state.authenticated = False
     st.session_state.access_token = ""
 
-# --- RESPONSIVE WEB FRAME LAYOUT ---
+# --- APPLICATION FRAMEWORK LAYOUT ---
 st.set_page_config(page_title="Enterprise Trading Terminal", layout="wide")
 st.title("⚡ ENTERPRISE MULTI-INDEX TERMINAL")
-st.caption(f"Audit Logs: {LOG_FILE} | Strategy State: Active Automated Strangle Engine")
+st.caption(f"Audit Records: {LOG_FILE} | Workspace: Hands-Free OAuth Live Execution Engine")
 
-# --- LOGIN HANDLING SYSTEM ---
+# --- AUTHENTICATION AUTOMATION ENGINE ---
 token_file = f"fyers_token_{date.today()}.txt"
 if os.path.exists(token_file) and not st.session_state.authenticated:
     with open(token_file, 'r') as f:
@@ -56,22 +92,38 @@ if os.path.exists(token_file) and not st.session_state.authenticated:
         st.session_state.authenticated = True
 
 if not st.session_state.authenticated:
-    st.warning("🔐 FYERS LIVE AUTHENTICATION AGENT INITIATED")
+    st.info("🔐 INITIATING AUTOMATED HANDSHAKE LOGIN...")
     session = fyersModel.SessionModel(client_id=CLIENT_ID, secret_key=SECRET_KEY, redirect_uri=REDIRECT_URI, response_type="code", grant_type="authorization_code")
-    st.markdown(f"[Click Here to Authorize App via Broker Portal]({session.generate_authcode()})")
-    redirect_input = st.text_input("Paste the final redirect URL from your browser address bar here:")
-    if redirect_input:
-        try:
-            code = parse_qs(urlparse(redirect_input).query)['auth_code'][0]
-            session.set_token(code)
-            st.session_state.access_token = session.generate_token()["access_token"]
-            with open(token_file, 'w') as f: f.write(st.session_state.access_token)
-            st.session_state.authenticated = True
-            st.rerun()
-        except Exception as e: st.error(f"Auth Block Failed: {e}")
-    st.stop()
+    auth_url = session.generate_authcode()
+    
+    # Start the temporary receiver thread immediately in the background
+    oauth_thread = threading.Thread(target=run_temporary_oauth_server, daemon=True)
+    oauth_thread.start()
+    
+    # Automatically command your operating system's default browser to open the login page
+    webbrowser.open(auth_url)
+    
+    status_placeholder = st.empty()
+    status_placeholder.warning("⏳ Awaiting login completion inside your external web browser window...")
+    
+    # Hold execution flow cleanly until background interceptor catches the incoming parameters
+    while captured_auth_code is None:
+        time.sleep(0.2)
+        
+    status_placeholder.success("🚀 Token detected! Verifying exchange keys with broker core...")
+    
+    try:
+        session.set_token(captured_auth_code)
+        st.session_state.access_token = session.generate_token()["access_token"]
+        with open(token_file, 'w') as f: 
+            f.write(st.session_state.access_token)
+        st.session_state.authenticated = True
+        st.rerun()
+    except Exception as e:
+        st.error(f"Authentication Block Failure: {e}")
+        st.stop()
 
-# --- BACKEND FUNCTIONAL ENHANCEMENTS ---
+# --- REUSABLE SYSTEM TRADING ACTIONS ---
 class WebTradingEngine:
     def __init__(self):
         self.fyers = fyersModel.FyersModel(client_id=CLIENT_ID, token=st.session_state.access_token, is_async=False)
@@ -87,7 +139,6 @@ class WebTradingEngine:
                 st.session_state.market_data[idx]["lot"] = 65 if idx == "NIFTY" else 20
 
     def get_live_broker_order_book(self):
-        """Fetches the real-time Order Book straight from the exchange endpoints."""
         try:
             res = self.fyers.orderbook()
             if res.get("s") == "ok" and "orderBook" in res:
@@ -101,7 +152,7 @@ class WebTradingEngine:
                         "Side": "BUY" if o.get("side") == 1 else "SELL",
                         "Qty": o.get("qty", 0),
                         "Price": f"₹{o.get('price', 0.0):.2f}",
-                        "Status": f"[bold]{o.get('statusMsg', 'UNKNOWN')}[/]"
+                        "Status": str(o.get('statusMsg', 'UNKNOWN'))
                     })
                 st.session_state.order_history = orders
         except:
@@ -121,7 +172,8 @@ class WebTradingEngine:
             res = requests.post("https://api-t1.fyers.in/api/v3/multiorder/margin", headers=headers, json=margin_payload).json()
             if res.get("s") == "ok": return float(res['data'].get('margin_total', 0.0))
             return 0.0
-        except: return 0.0
+        except: 
+            return 0.0
 
     def execute_hedged_basket(self, idx, spot):
         cfg = INDEX_MAP[idx]
@@ -141,7 +193,6 @@ class WebTradingEngine:
             
             st.session_state.market_data[idx]["margin"] = self.calculate_live_margin(idx, hce_sym, hpe_sym, ce_sym, pe_sym, lot_qty)
 
-            # Hedge Sequence (Buys deploy before short legs)
             order_legs = [
                 {"symbol": hce_sym, "side": 1, "action": "HEDGE_BUY"},
                 {"symbol": hpe_sym, "side": 1, "action": "HEDGE_BUY"},
@@ -155,13 +206,12 @@ class WebTradingEngine:
                 self.fyers.place_order(data=payload)
                 log_order_execution(idx, leg['symbol'], lot_qty, leg['side'], spot, leg['action'])
                 
-                if leg['side'] == -1: # Intraday protective StopLoss deployment
+                if leg['side'] == -1: 
                     sl_pld = {"symbol": leg['symbol'], "qty": lot_qty, "type": 3, "side": 1, "productType": "MARGIN", "stopPrice": spot * 1.5, "limitPrice": 0.0}
                     self.fyers.place_order(data=sl_pld)
 
                 st.session_state.positions.append({"time": exec_time, "idx": idx, "sym": leg['symbol'], "qty": lot_qty if leg['side'] == 1 else -lot_qty, "entry": spot})
             
-            # Instantly query order history following an execution loop
             self.get_live_broker_order_book()
         except:
             pass
@@ -181,36 +231,38 @@ class WebTradingEngine:
                 self.execute_hedged_basket(idx, spot)
                 st.session_state.active_signals[idx] = "ROLL_CALL_DOWN"
 
-# --- SYSTEM INIT AND DATA CONDUIT MANAGEMENT ---
-if "engine" not in st.session_state:
-    engine = WebTradingEngine()
-    engine.sync_lots()
-    engine.get_live_broker_order_book() # Initial audit book download
+# --- DATA STREAM CONDUIT LAYER ---
+def run_websocket(target_token):
+    ws_token = f"{CLIENT_ID}:{target_token}"
     
     def on_msg(m):
         if isinstance(m, dict) and 'symbol' in m and 'ltp' in m:
             st.session_state.ws_data[m['symbol']] = float(m['ltp'])
         elif isinstance(m, list):
             for i in m:
-                if 'symbol' in i and 'ltp' in i: st.session_state.ws_data[i['symbol']] = float(i['ltp'])
+                if 'symbol' in i and 'ltp' in i: 
+                    st.session_state.ws_data[i['symbol']] = float(i['ltp'])
 
-    def run_websocket():
-        ws_token = f"{CLIENT_ID}:{st.session_state.access_token}"
-        ws = data_ws.FyersDataSocket(access_token=ws_token, log_path="", litemode=True, reconnect=True, on_message=on_msg)
-        ws.connect()
-        ws.subscribe(symbols=[INDEX_MAP[x]["sym"] for x in INDEX_MAP], data_type="SymbolUpdate")
+    ws = data_ws.FyersDataSocket(access_token=ws_token, log_path="", litemode=True, reconnect=True, on_message=on_msg)
+    ws.connect()
+    ws.subscribe(symbols=[INDEX_MAP[x]["sym"] for x in INDEX_MAP], data_type="SymbolUpdate")
 
-    threading.Thread(target=run_websocket, daemon=True).start()
+if "engine" not in st.session_state:
+    engine = WebTradingEngine()
+    engine.sync_lots()
+    engine.get_live_broker_order_book() 
+    
+    threading.Thread(target=run_websocket, args=(st.session_state.access_token,), daemon=True).start()
     st.session_state.engine = engine
 
-# Run algorithm logic checks on every loop render pass
+# Run live strategy updates
 st.session_state.engine.check_signals()
 
-# --- WEB RENDER LAYOUT CHANNELS ---
+# --- STREAMLIT GRAPHICAL RENDERING ---
 col1, col2 = st.columns([2, 1])
 
 with col1:
-    st.subheader("📊 DUAL-INDEX TRACKER")
+    st.subheader("📊 DUAL-INDEX MONITORS")
     m_data = []
     for idx in INDEX_MAP:
         spot = st.session_state.ws_data.get(INDEX_MAP[idx]["sym"], 0.0)
@@ -224,13 +276,12 @@ with col1:
     st.table(pd.DataFrame(m_data))
 
 with col2:
-    st.subheader("📋 REFRESH BOOK DATA")
+    st.subheader("📋 REFRESH PANEL")
     if st.button("🔄 Sync Live Order Book"):
         st.session_state.engine.get_live_broker_order_book()
-        st.success("Synchronized with Exchange!")
+        st.success("Synchronized with Exchange Records!")
 
-# REQUISITION VIEW: OPEN STRANGLE POSITIONS
-st.subheader("💼 ACTIVE STRANGLE POSITIONS")
+st.subheader("💼 ACTIVE HEDGED STRANGLE POSITIONS")
 if len(st.session_state.positions) > 0:
     p_data = []
     total_mtm = 0.0
@@ -247,13 +298,11 @@ if len(st.session_state.positions) > 0:
 else:
     st.info("Awaiting algorithmic entry triggers to initiate iron condor positions.")
 
-# NEW REQUISITION VIEW: LIVE EXCHANGE ORDER BOOK HISTORY
 st.subheader("📜 BROKER ORDER BOOK & HISTORY")
 if len(st.session_state.order_history) > 0:
-    st.dataframe(pd.DataFrame(st.session_state.order_history), use_container_width=True)
+    st.dataframe(pd.DataFrame(st.session_state.order_history), width="stretch")
 else:
     st.info("No orders found in your broker terminal for the current trading session.")
 
-# Controlled user-interface looping rerun interval
 time.sleep(1)
 st.rerun()
