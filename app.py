@@ -44,20 +44,20 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         global captured_auth_code
         self.send_response(200)
-        self.send_header("Content-type", "text/html")
+        self.send_header("Content-type", "text/html; charset=utf-8")  # Explicitly state UTF-8 encoding
         self.end_headers()
         
-        # Parse the URL path query variables arriving at the local port
         query_components = parse_qs(urlparse(self.path).query)
         if "auth_code" in query_components:
             captured_auth_code = query_components["auth_code"][0]
-            # Output confirmation directly onto the browser window tab
-            self.wfile.write(b"<html><body style='font-family:sans-serif; text-align:center; margin-top:50px;'>")
-            self.wfile.write(b"<h2 style='color:#2ecc71;'>🚀 Verification Successful!</h2>")
-            self.wfile.write(b"<p>Fyers authorization code intercepted. You can close this browser tab now.</p>")
-            self.wfile.write(b"</body></html>")
+            
+            # FIXED: Removed the 'b' prefix and explicitly encoded via .encode('utf-8')
+            self.wfile.write("<html><body style='font-family:sans-serif; text-align:center; margin-top:50px;'>".encode('utf-8'))
+            self.wfile.write("<h2 style='color:#2ecc71;'>🚀 Verification Successful!</h2>".encode('utf-8'))
+            self.wfile.write("<p>Fyers authorization code intercepted. You can close this browser tab now.</p>".encode('utf-8'))
+            self.wfile.write("</body></html>".encode('utf-8'))
         else:
-            self.wfile.write(b"Authorization parameter missing. Retry.")
+            self.wfile.write("Authorization parameter missing. Retry.".encode('utf-8'))
 
     def log_message(self, format, *args):
         return  # Suppress internal console logging junk
